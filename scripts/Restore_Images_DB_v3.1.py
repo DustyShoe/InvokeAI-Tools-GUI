@@ -427,34 +427,35 @@ def get_table_columns(cursor: sqlite3.Cursor, table_name: str) -> set[str]:
     return {column[1] for column in cursor.fetchall()}
 
 
-def get_or_create_board(cursor: sqlite3.Cursor, board_name: str) -> Tuple[str, bool]:
-    """Get a system-owned board by name, creating it when necessary."""
+def get_or_create_board(cursor: sqlite3.Cursor, board_name: str, owner_id: str) -> Tuple[str, bool]:
+    """Resolve a board within the selected owner's boards outside projects."""
     board_columns = get_table_columns(cursor, "boards")
     if not board_columns:
         raise RuntimeError("The database does not contain a boards table")
 
+    conditions = ["board_name = ?"]
+    parameters = [board_name]
     if "user_id" in board_columns:
-        cursor.execute(
-            "SELECT board_id FROM boards WHERE board_name = ? AND COALESCE(user_id, 'system') = 'system' "
-            "ORDER BY created_at LIMIT 1",
-            (board_name,),
-        )
-    else:
-        cursor.execute(
-            "SELECT board_id FROM boards WHERE board_name = ? ORDER BY created_at LIMIT 1",
-            (board_name,),
-        )
-
-    existing_board = cursor.fetchone()
-    if existing_board is not None:
-        return existing_board[0], False
+        conditions.append("COALESCE(user_id, 'system') = ?")
+        parameters.append(owner_id)
+    if "project_id" in board_columns:
+        conditions.append("project_id IS NULL")
+    if "deleted_at" in board_columns:
+        conditions.append("deleted_at IS NULL")
+    rows = cursor.execute(
+        f"SELECT board_id FROM boards WHERE {' AND '.join(conditions)} ORDER BY created_at LIMIT 2", parameters
+    ).fetchall()
+    if len(rows) > 1:
+        raise ValueError(f"Multiple boards named {board_name!r} exist for the selected owner.")
+    if rows:
+        return rows[0][0], False
 
     board_id = str(uuid.uuid4())
     columns = ["board_id", "board_name"]
     values = [board_id, board_name]
     if "user_id" in board_columns:
         columns.append("user_id")
-        values.append("system")
+        values.append(owner_id)
 
     placeholders = ",".join("?" for _ in columns)
     cursor.execute(
@@ -548,11 +549,11 @@ def import_strategy(root: Path) -> str:
     return strategy
 
 
-def import_subfolder(strategy: str, name: str) -> str:
+def import_subfolder(strategy: str, name: str, image_category: str = "general") -> str:
     if strategy == "date":
         return datetime.datetime.now().strftime("%Y/%m/%d")
     if strategy == "type":
-        return "general"  # Newly restored images use general/internal.
+        return image_category
     if strategy == "hash":
         return name[:2]
     return ""
@@ -573,7 +574,10 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0, help="Limit number of files to process (0 = no limit)")
     parser.add_argument("--source-path", type=Path, help="Optional batch folder; external files are copied into outputs/images")
     parser.add_argument("--board-name", help="Board for newly registered images; blank uses automatic boards")
+    parser.add_argument("--owner-id", default="system", help="InvokeAI user ID for restored images and boards")
+    parser.add_argument("--destination", choices=("media", "uploads"), default="media", help="Board tab for newly registered images")
     args = parser.parse_args()
+    image_category, image_origin = ("user", "external") if args.destination == "uploads" else ("general", "internal")
 
     config = ConfigMapper()
     root = Path.cwd()
@@ -624,6 +628,26 @@ def main() -> int:
     cursor = connection.cursor()
 
     columns = get_table_columns(cursor, "images")
+    user_columns = get_table_columns(cursor, "users")
+    if user_columns:
+        valid_owner = cursor.execute(
+            "SELECT 1 FROM users WHERE user_id = ? AND is_active = 1", (args.owner_id,)
+        ).fetchone()
+    else:
+        valid_owner = args.owner_id == "system"
+    if not valid_owner or (args.owner_id != "system" and "user_id" not in columns):
+        print("[ERROR] The selected owner is unavailable in this database.")
+        connection.close()
+        return 1
+    other_owner_images = set()
+    has_owner_column = "user_id" in columns
+    if has_owner_column:
+        other_owner_images = {
+            row[0] for row in cursor.execute(
+                "SELECT image_name FROM images WHERE COALESCE(user_id, 'system') != ?", (args.owner_id,)
+            )
+        }
+    has_file_size_column = "file_size_bytes" in columns
     has_workflow_column = "has_workflow" in columns
     has_subfolder_column = "image_subfolder" in columns
 
@@ -692,6 +716,10 @@ def main() -> int:
         cancellation_checkpoint(connection)
         image_name = image_path.name
         stats["processed"] += 1
+        if image_name in other_owner_images:
+            print(f"[INFO] Skipping {image_name}: registered to another owner")
+            report_progress(stats["processed"], len(image_paths))
+            continue
         source_image = image_path
         stats_before = stats.copy()
         created_before = len(created_boards)
@@ -713,7 +741,7 @@ def main() -> int:
                     print(f"[INFO] Identical file already present: {image_path}")
                 else:
                     # Reuse an existing record's location when its file is missing.
-                    folder = existing_subfolders.get(image_name, import_subfolder(strategy, image_name))
+                    folder = existing_subfolders.get(image_name, import_subfolder(strategy, image_name, image_category))
                     image_path = outputs_path / folder / image_name
                     if not image_path.resolve().is_relative_to(outputs_path):
                         raise ValueError(f"Unsafe destination: {image_path}")
@@ -791,8 +819,8 @@ def main() -> int:
                 ]
                 values = [
                     image_name,
-                    "internal",
-                    "general",
+                    image_origin,
+                    image_category,
                     width,
                     height,
                     metadata_json,
@@ -807,6 +835,13 @@ def main() -> int:
                     columns.append("has_workflow")
                     values.append(bool(has_workflow))
 
+                if has_owner_column:
+                    columns.append("user_id")
+                    values.append(args.owner_id)
+                if has_file_size_column:
+                    columns.append("file_size_bytes")
+                    values.append(thumbnail_source.stat().st_size)
+
                 placeholders = ",".join("?" for _ in columns)
                 query = f"INSERT INTO images ({', '.join(columns)}) VALUES ({placeholders})"
                 target_board_name = no_metadata_board_name if metadata_json is None else import_board_name
@@ -814,7 +849,7 @@ def main() -> int:
                 if not args.dry_run:
                     target_board_id = board_ids.get(target_board_name)
                     if target_board_id is None:
-                        target_board_id, board_created = get_or_create_board(cursor, target_board_name)
+                        target_board_id, board_created = get_or_create_board(cursor, target_board_name, args.owner_id)
                         board_ids[target_board_name] = target_board_id
                         if board_created:
                             created_boards.append(target_board_name)

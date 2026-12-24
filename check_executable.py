@@ -33,7 +33,7 @@ def check(executable):
             return text
         result = subprocess.run([str(exe), '--check-gui'], cwd=root, env=environment, timeout=60)
         assert result.returncode == 0, 'GUI startup failed'
-        for key in ('restore', 'assets', 'board', 'png', 'repair'):
+        for key in ('restore', 'assets', 'board', 'png', 'snapshots', 'delete_project'):
             assert 'usage:' in operation(key, ['--help'])
         images = root / 'outputs/images/general'
         images.mkdir(parents=True)
@@ -43,7 +43,6 @@ def check(executable):
         db = root / 'databases/invokeai.db'
         with closing(sqlite3.connect(db)) as c:
             c.executescript("CREATE TABLE images(image_name TEXT PRIMARY KEY, image_origin TEXT, image_category TEXT, width INT, height INT, metadata TEXT, is_intermediate INT, created_at TEXT, updated_at TEXT, image_subfolder TEXT DEFAULT ''); CREATE TABLE boards(board_id TEXT PRIMARY KEY, board_name TEXT, created_at TEXT); CREATE TABLE board_images(board_id TEXT, image_name TEXT);")
-        operation('repair', ['--db-path', str(db), '--dry-run'])
         args = ['--db-path', str(db), '--outputs-path', str(images.parent), '--no-backup']
         original = db.read_bytes()
         operation('restore', args + ['--dry-run'])
@@ -108,27 +107,7 @@ def check(executable):
             preview.verify()
         with closing(sqlite3.connect(db)) as c:
             assert c.execute("SELECT b.board_name FROM boards b JOIN board_images bi USING(board_id) WHERE bi.image_name='batch-image.png'").fetchone()[0] == 'Imported batch'
-        from test_cancellation import load
-        repair_module = load('scripts/Repair_Image_Deletion.py', 'repair_exe_fixture')
-        with closing(sqlite3.connect(db)) as c:
-            c.execute('CREATE TABLE image_subfolder_move_jobs(id INTEGER PRIMARY KEY,state TEXT)')
-            c.execute("INSERT INTO image_subfolder_move_jobs VALUES(1,'committed')")
-            c.execute(repair_module.CREATE.replace('_repair_9504','').replace(' ON DELETE CASCADE',''))
-            c.execute("INSERT INTO image_subfolder_move_items(job_id,image_name,old_subfolder,new_subfolder,state) VALUES(1,'batch-image.png','','general','committed')")
-            c.commit()
-        original_db = db.read_bytes()
-        operation('repair', ['--db-path', str(db), '--dry-run'])
-        assert db.read_bytes() == original_db
-        operation('repair', ['--db-path', str(db)], expected=130, stop=True)
-        assert db.read_bytes() == original_db
-        operation('repair', ['--db-path', str(db)])
-        with closing(sqlite3.connect(db)) as c:
-            c.execute('PRAGMA foreign_keys=ON')
-            assert any(row[2]=='images' and row[6]=='CASCADE' for row in c.execute('PRAGMA foreign_key_list(image_subfolder_move_items)'))
-            c.execute("DELETE FROM images WHERE image_name='batch-image.png'")
-            assert c.execute('SELECT COUNT(*) FROM image_subfolder_move_items').fetchone()[0]==0
-            c.rollback()
-        print('PASS: isolated EXE, GUI startup, five embedded operations, dry run, writes, subfolders, safe-stop requests')
+        print('PASS: isolated EXE, GUI startup, six embedded operations, dry run, writes, subfolders, safe-stop requests')
 
 
 if __name__ == '__main__':

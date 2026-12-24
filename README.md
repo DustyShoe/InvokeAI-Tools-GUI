@@ -1,10 +1,10 @@
-# InvokeAI Database Tools v1.1
+# InvokeAI v7 Database Tool v1.2
 
 A desktop application for InvokeAI database maintenance and PNG recompression.
-It brings the scripts from [InvokeAI-Tools](https://github.com/DustyShoe/InvokeAI-Tools)
-together in a convenient graphical interface.
+This edition adapts the [InvokeAI-Tools](https://github.com/DustyShoe/InvokeAI-Tools)
+maintenance scripts for InvokeAI v7 and brings them together in a desktop interface.
 
-![InvokeAI Database Tools v1.1 screenshot](docs/images/invokeai-tools-gui-v1.1.png)
+![InvokeAI v7 Database Tool v1.2 screenshot](docs/images/invokeai-v7-database-tool-v1.2.png)
 
 ## Getting started
 
@@ -18,7 +18,7 @@ The log shows results, skipped files, and errors. Right-click to copy selected
 text or the entire log.
 
 Stop InvokeAI before applying changes. Keep a backup of your database and images.
-Restore and Fix Image Deletion create database backups automatically; the board
+Restore creates database backups automatically; the board
 conversion operations do not.
 
 ## Operations
@@ -26,22 +26,35 @@ conversion operations do not.
 - **Restore Images Database** — register missing images and recover embedded
   metadata and create missing WebP thumbnails. Existing records retain their
   board membership.
-- **Convert Board to Assets** — reclassify images on the selected board as user
-  assets, preserving their files, metadata, and board membership.
-- **Convert Assets to Board** — reclassify images on the selected board as regular
-  gallery images, keeping them on the same board.
+- **Move Images to Uploads** — reclassify images on the selected board as uploads.
+- **Move Images to Media** — reclassify images on the selected board as regular
+  gallery images.
 - **Recompress PNG** — reduce PNG file sizes using compression level 9 without
   changing pixels. Smaller results replace the originals. The summary reports space freed in megabytes;
   Dry run reports potential savings.
-- **Fix Image Deletion (#9504)** — repair the database issue that blocks deleting
-  images after folder migration. Already repaired databases are left unchanged.
-  Unfinished migrations or database integrity problems block the repair.
+
+- **Mark Unused Other Images (#10684)** — preview unused images in the
+  `other` category and mark them as intermediates, including internal images. Close InvokeAI and its
+  browser sessions before applying, then use InvokeAI Intermediates cleanup
+  to reclaim space.
+- **Delete Project** — select a project by name, owner and ID. Applying removes
+  the project and its inbox and releases its other boards. Media records and
+  files are kept.
+
+Both maintenance operations create a SQLite backup before applying changes.
 
 Board conversion requires an explicit board selection.
 
 ## Import a batch
 
-For Restore, **Source folder** and **Import board** are optional.
+For Restore, select **Import owner** below the root directory. Newly registered
+images and import boards belong to that account. Existing records belonging to
+another owner are skipped. Restore uses boards outside projects.
+
+Use **Import to** to choose **Media** (the default) or **Uploads** for newly
+registered images.
+
+**Source folder** and **Import board** are optional.
 
 Leave Source folder empty to scan the configured `outputs/images` directory.
 Select a folder to process a particular batch. Files already inside

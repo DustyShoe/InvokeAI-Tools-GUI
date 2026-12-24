@@ -23,24 +23,25 @@ REPO = Path(__file__).resolve().parent
 GITHUB_URL = 'https://github.com/DustyShoe/InvokeAI-Tools-GUI'
 OPERATIONS = {
     'restore': ('Restore Images Database', 'scripts/Restore_Images_DB_v3.1.py'),
-    'assets': ('Convert Board to Assets', 'scripts/Convert_Board_to_Assets_v1.1.py'),
-    'board': ('Convert Assets to Board', 'scripts/Convert_Assets_to_Board_v1.1.py'),
+    'assets': ('Move Images to Uploads', 'scripts/Convert_Board_to_Assets_v1.1.py'),
+    'board': ('Move Images to Media', 'scripts/Convert_Assets_to_Board_v1.1.py'),
     'png': ('Recompress PNG', 'scripts/png_recompress_level9_v1.0.py'),
-    'repair': ('Fix Image Deletion (#9504)', 'scripts/Repair_Image_Deletion.py'),
+    'snapshots': ('Mark Unused Other Images (#10684)', 'scripts/Maintain_V7_Database.py'),
+    'delete_project': ('Delete Project', 'scripts/Maintain_V7_Database.py'),
 }
 
 
 
 OPERATION_HELP = {
-    'repair': (
-        "Repair the database issue that prevents deleting images after a folder "
-        "migration (InvokeAI #9504). Adds cascading deletion to the move journal.\n\n"
-        "Stop InvokeAI before applying. A database backup is created automatically. "
-        "Images, files and completed move records are preserved. Unfinished migrations "
-        "or database integrity errors block the repair.\n\n"
-        "Dry run checks whether the repair is needed without writing changes. "
-        "Already repaired databases are left unchanged. Stop rolls back pending "
-        "schema changes; a final commit already in progress is allowed to finish."
+    'snapshots': (
+        "Preview or mark unused images in the 'other' category as intermediates. "
+        "Stop InvokeAI and close its browser sessions before applying. "
+        "Use Intermediates cleanup in InvokeAI to remove the marked files."
+    ),
+    'delete_project': (
+        "Delete the selected project's database record and inbox. "
+        "Other project boards are released, and media records and files are kept. "
+        "Dry run previews the deletion. Applying creates a database backup."
     ),
     'restore': (
         "Register missing PNG, JPEG and WebP images and recover embedded metadata. "
@@ -54,15 +55,15 @@ OPERATION_HELP = {
         "copies remain available for the next run."
     ),
     'assets': (
-        "Reclassify images on the selected board as user assets. "
-        "They become available in InvokeAI's asset views.\n\n"
+        "Show images from the selected board in Uploads."
+        "\n\n"
         "Board membership, metadata and image files stay unchanged. "
         "Images whose files cannot be found are skipped.\n\n"
         "Dry run lists planned changes. Stop rolls back the pending database "
         "transaction; a final commit already in progress is allowed to finish."
     ),
     'board': (
-        "Reclassify images on the selected board as regular gallery images.\n\n"
+        "Show images from the selected board in Media.\n\n"
         "Images remain on the same board; files are not moved or copied. "
         "Metadata is preserved. Images whose files cannot be found are skipped.\n\n"
         "Dry run lists planned changes. Stop rolls back the pending database "
@@ -167,11 +168,13 @@ class HoverHelp:
             self.window.destroy()
             self.window = None
 
-def configured_paths(root):
+def configured_paths(root, *, require_local_db=False):
     file = root / 'invokeai.yaml'
     config = (yaml.safe_load(file.read_text(encoding='utf-8-sig')) or {}) if file.is_file() else {}
     if not isinstance(config, dict):
         raise ValueError('Invalid invokeai.yaml: expected a mapping')
+    if require_local_db and (config.get('db_url') or os.environ.get('INVOKEAI_DB_URL')):
+        raise ValueError('This operation requires a local SQLite database. InvokeAI is configured with db_url.')
     invokeai = config.get('InvokeAI') or {}
     if not isinstance(invokeai, dict):
         raise ValueError('Invalid invokeai.yaml: InvokeAI must be a mapping')
@@ -203,13 +206,15 @@ def parse_progress_line(line):
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title(f'InvokeAI Database Tools v{VERSION}')
-        self.geometry('760x790')
+        self.title(f'InvokeAI v7 Database Tool v{VERSION}')
+        self.geometry('820x860')
         self.minsize(680, 720)
         self.configure(fg_color='#181c20')
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(4, weight=1)
         self.root_path = tk.StringVar()
+        self.owners = {}
+        self.projects = {}
         self.source_path = tk.StringVar()
         self.import_board = tk.StringVar()
         self.restore_controls = []
@@ -231,7 +236,7 @@ class App(ctk.CTk):
         header = ctk.CTkFrame(self, fg_color='transparent')
         header.grid(row=0, column=0, sticky='ew', padx=24, pady=(20, 16))
         header.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(header, text=f'InvokeAI Database Tools v{VERSION}',
+        ctk.CTkLabel(header, text=f'InvokeAI v7 Database Tool v{VERSION}',
                      font=('Segoe UI', 18, 'bold'), anchor='w').grid(row=0, column=0, sticky='ew')
         self.about_button = ctk.CTkButton(header, text='?', width=32, height=32,
                                          font=('Segoe UI', 18, 'bold'), fg_color='#30363e',
@@ -248,6 +253,10 @@ class App(ctk.CTk):
         browse = ctk.CTkButton(paths, text='Browse', width=92, height=36, command=self.browse)
         browse.grid(row=1, column=1, padx=(10, 0), pady=(4, 12))
         self.controls.extend([entry, browse])
+        ctk.CTkLabel(paths, text='Import owner').grid(row=2, column=0, sticky='w')
+        self.owner_menu = ctk.CTkOptionMenu(paths, values=['Select InvokeAI root'], height=32)
+        self.owner_menu.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(4, 12))
+        self.owner_menu.set('Select InvokeAI root')
         operations = ctk.CTkFrame(self, fg_color='transparent')
         operations.grid(row=2, column=0, sticky='ew', padx=24)
         operations.grid_columnconfigure(1, weight=1)
@@ -262,18 +271,25 @@ class App(ctk.CTk):
                                          command=lambda value, operation=key: self.select_board(operation, value))
                 menu.grid(row=row, column=1, sticky='ew')
                 self.menus[key] = menu
-        ctk.CTkLabel(operations, text='Source folder (optional)').grid(row=6, column=0, sticky='w')
+        self.project_menu = ctk.CTkOptionMenu(operations, values=['Select a project'], height=32)
+        self.project_menu.grid(row=len(OPERATIONS), column=1, sticky='ew')
+        self.project_menu.set('Select a project')
+        ctk.CTkLabel(operations, text='Source folder (optional)').grid(row=7, column=0, sticky='w')
         source_frame = ctk.CTkFrame(operations, fg_color='transparent')
-        source_frame.grid(row=6, column=1, sticky='ew', pady=(8, 4))
+        source_frame.grid(row=7, column=1, sticky='ew', pady=(8, 4))
         source_frame.grid_columnconfigure(0, weight=1)
         source_entry = ctk.CTkEntry(source_frame, textvariable=self.source_path, placeholder_text='Default: outputs/images')
         source_entry.grid(row=0, column=0, sticky='ew')
         source_browse = ctk.CTkButton(source_frame, text='Browse', width=70, command=self.browse_source)
         source_browse.grid(row=0, column=1, padx=(6, 0))
-        ctk.CTkLabel(operations, text='Import board (optional)').grid(row=7, column=0, sticky='w')
+        ctk.CTkLabel(operations, text='Import board (optional)').grid(row=8, column=0, sticky='w')
         board_entry = ctk.CTkEntry(operations, textvariable=self.import_board, placeholder_text='Default: automatic boards')
-        board_entry.grid(row=7, column=1, sticky='ew', pady=(4, 8))
-        self.restore_controls.extend([source_entry, source_browse, board_entry])
+        board_entry.grid(row=8, column=1, sticky='ew', pady=(4, 8))
+        ctk.CTkLabel(operations, text='Import to').grid(row=9, column=0, sticky='w')
+        self.import_destination = ctk.CTkOptionMenu(operations, values=['Media', 'Uploads'], height=32)
+        self.import_destination.grid(row=9, column=1, sticky='ew', pady=(4, 8))
+        self.import_destination.set('Media')
+        self.restore_controls.extend([source_entry, source_browse, board_entry, self.import_destination])
         actions = ctk.CTkFrame(self, fg_color='transparent')
         actions.grid(row=3, column=0, sticky='ew', padx=24, pady=(14, 12))
         actions.grid_columnconfigure(0, weight=1)
@@ -303,7 +319,7 @@ class App(ctk.CTk):
         self.progress = ctk.CTkProgressBar(footer, height=8)
         self.progress.grid(row=1, column=0, sticky='ew', pady=(4, 0))
         self.progress.set(0)
-        self.append_log(f'[INFO] InvokeAI Database Tools v{VERSION} initialized.\n[INFO] Choose the InvokeAI root directory.')
+        self.append_log(f'[INFO] InvokeAI v7 Database Tool v{VERSION} initialized.\n[INFO] Choose the InvokeAI root directory.')
         self.update_controls()
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.after(80, self.poll)
@@ -319,7 +335,7 @@ class App(ctk.CTk):
         window.title('About')
         window.transient(self)
         window.resizable(False, False)
-        ctk.CTkLabel(window, text=f'InvokeAI Database Tools v{VERSION}',
+        ctk.CTkLabel(window, text=f'InvokeAI v7 Database Tool v{VERSION}',
                      font=('Segoe UI', 18, 'bold')).pack(padx=24, pady=(24, 8))
         ctk.CTkLabel(window, text='Database maintenance and PNG recompression.').pack(padx=24, pady=(0, 16))
         ctk.CTkButton(window, text='GitHub: DustyShoe/InvokeAI-Tools-GUI',
@@ -335,6 +351,56 @@ class App(ctk.CTk):
         window.geometry(f'{width}x{height}+{x}+{y}')
         window.deiconify()
         window.focus_set()
+
+    def confirm_project_deletion(self, name, owner, project_id):
+        dialog = tk.Toplevel(self, bg='#181c20')
+        dialog.withdraw()
+        dialog.title('Delete project')
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        confirmed = False
+
+        def confirm():
+            nonlocal confirmed
+            confirmed = True
+            dialog.destroy()
+
+        icon = tk.Canvas(dialog, width=48, height=48, bg='#181c20', highlightthickness=0)
+        icon.create_polygon(24, 3, 46, 43, 2, 43, fill='#d2323c')
+        icon.create_line(24, 17, 24, 29, fill='white', width=3, capstyle='round')
+        icon.create_oval(22, 33, 26, 37, fill='white', outline='')
+        icon.grid(row=0, column=0, rowspan=2, sticky='n', padx=(20, 12), pady=(20, 0))
+
+        ctk.CTkLabel(dialog, text='Delete this project permanently?',
+                     font=('Segoe UI', 16, 'bold')).grid(row=0, column=1, sticky='w', padx=(0, 20), pady=(20, 4))
+        details = (
+            f'Project: {name}\nOwner: {owner}\nProject ID: {project_id}\n\n'
+            'The project, its saved Canvas and layers, and its inbox board will be permanently deleted. '
+            'This cannot be undone in the app.\n\n'
+            'Images and videos from the inbox will remain on disk and appear under Uncategorized.\n\n'
+            'A database backup will be created before deletion. Stop InvokeAI before continuing.'
+        )
+        ctk.CTkLabel(dialog, text=details, justify='left', wraplength=400).grid(
+            row=1, column=1, sticky='w', padx=(0, 20)
+        )
+        buttons = ctk.CTkFrame(dialog, fg_color='transparent')
+        buttons.grid(row=2, column=0, columnspan=2, sticky='e', padx=20, pady=20)
+        cancel = ctk.CTkButton(buttons, text='Cancel', width=90, command=dialog.destroy)
+        cancel.pack(side='left', padx=(0, 8))
+        ctk.CTkButton(buttons, text='Delete project', width=120, fg_color='#ac2630',
+                      hover_color='#84202a', command=confirm).pack(side='left')
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        dialog.update_idletasks()
+        width, height = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+        x = self.winfo_rootx() + (self.winfo_width() - width) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - height) // 2
+        dialog.geometry(f'+{x}+{y}')
+        dialog.deiconify()
+        dialog.wait_visibility()
+        dialog.grab_set()
+        cancel.focus_set()
+        self.wait_window(dialog)
+        return confirmed
 
     def open_github(self):
         webbrowser.open(GITHUB_URL, new=2)
@@ -397,17 +463,47 @@ class App(ctk.CTk):
             root = None
         if root == self.loaded_root:
             return
+        selected_owner = self.owners.get(self.owner_menu.get()) if root == self.board_selection_root else None
+        selected_project = self.projects.get(self.project_menu.get()) if root == self.board_selection_root else None
+        self.owners = {}
+        self.projects = {}
         self.boards = []
         self.loaded_root = None
         if root:
             try:
-                database, _ = configured_paths(root)
+                database, _ = configured_paths(root, require_local_db=True)
                 with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)) as connection:
+                    user_columns = {row[1] for row in connection.execute('PRAGMA table_info(users)')}
+                    if user_columns:
+                        label = "COALESCE(NULLIF(username, ''), email, user_id)" if 'username' in user_columns else 'COALESCE(email, user_id)'
+                        users = connection.execute(
+                            f'SELECT user_id, {label} AS label FROM users WHERE is_active = 1 ORDER BY label COLLATE NOCASE'
+                        ).fetchall()
+                        self.owners = {f'{name} ({user_id})': user_id for user_id, name in users}
+                    else:
+                        self.owners = {'System': 'system'}
+                    if connection.execute("PRAGMA table_info(projects)").fetchone():
+                        owner_names = {user_id: name for user_id, name in users} if user_columns else {}
+                        self.projects = {
+                            f'{name} | {owner_names.get(owner_id, owner_id)} | {project_id}': (project_id, name, owner_names.get(owner_id, owner_id))
+                            for project_id, owner_id, name in connection.execute(
+                                'SELECT project_id, user_id, name FROM projects ORDER BY name COLLATE NOCASE'
+                            )
+                        }
                     self.boards = [row[0] for row in connection.execute('SELECT board_name FROM boards WHERE board_name IS NOT NULL ORDER BY board_name COLLATE NOCASE')]
                 self.loaded_root = root
                 self.append_log(f'[INFO] Loaded {len(self.boards)} boards from {database}')
             except Exception as exc:
                 self.append_log(f'[ERROR] Unable to load boards: {exc}')
+        owner_options = list(self.owners)
+        matching_owner = next((label for label, user_id in self.owners.items() if user_id == selected_owner), None)
+        owner_prompt = 'Select an owner' if owner_options else 'No owners available'
+        self.owner_menu.configure(values=owner_options or [owner_prompt])
+        self.owner_menu.set(matching_owner or (owner_options[0] if len(owner_options) == 1 else owner_prompt))
+        project_options = list(self.projects)
+        matching_project = next((label for label, project in self.projects.items() if project == selected_project), None)
+        self.project_menu.configure(values=project_options or ['No projects available'])
+        self.project_menu.set(matching_project or ('Select a project' if project_options else 'No projects available'))
         if root != self.board_selection_root:
             self.selected_boards = {'assets': None, 'board': None}
         self.board_selection_root = root
@@ -427,6 +523,9 @@ class App(ctk.CTk):
     def update_controls(self):
         for control in self.controls:
             control.configure(state='disabled' if self.running else 'normal')
+        self.owner_menu.configure(
+            state='normal' if not self.running and self.operation.get() == 'restore' and self.owners else 'disabled'
+        )
         for control in self.restore_controls:
             control.configure(state='normal' if not self.running and self.operation.get() == 'restore' else 'disabled')
         for key, menu in self.menus.items():
@@ -439,6 +538,9 @@ class App(ctk.CTk):
                 text_color_disabled='#858b92',
             )
         operation = self.operation.get()
+        self.project_menu.configure(
+            state='normal' if not self.running and operation == 'delete_project' and self.projects else 'disabled'
+        )
         needs_board = operation in self.menus
         can_run = not self.running and (not needs_board or self.selected_boards[operation] in self.boards)
         self.run_button.configure(state='normal' if can_run else 'disabled')
@@ -455,12 +557,12 @@ class App(ctk.CTk):
             root = Path(value).expanduser().resolve()
             if not root.is_dir():
                 raise ValueError('The root directory does not exist.')
-            database, images = configured_paths(root)
             key = self.operation.get()
+            database, images = configured_paths(root, require_local_db=key != 'png')
             script = REPO / OPERATIONS[key][1]
             if not script.is_file():
                 raise ValueError(f'Script not found: {script}')
-            if key != 'repair' and not images.is_dir():
+            if key not in ('snapshots', 'delete_project') and not images.is_dir():
                 raise ValueError(f'Images directory not found: {images}')
             args = ([sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, '-u', str(Path(__file__).resolve())]) + ['--run-operation', key]
             if key == 'png':
@@ -468,10 +570,20 @@ class App(ctk.CTk):
             else:
                 if not database.is_file():
                     raise ValueError(f'Database not found: {database}')
-                if key == 'repair':
-                    args += ['--db-path', str(database)]
+                if key == 'snapshots':
+                    args += ['--db-path', str(database), '--snapshots']
+                elif key == 'delete_project':
+                    project = self.projects.get(self.project_menu.get())
+                    if project is None:
+                        raise ValueError('Select a project first.')
+                    project_id, project_name, project_owner = project
+                    args += ['--db-path', str(database), '--project-id', project_id]
                 elif key == 'restore':
-                    args += ['--db-path', str(database), '--outputs-path', str(images)]
+                    owner_id = self.owners.get(self.owner_menu.get())
+                    if owner_id is None:
+                        raise ValueError('Select an import owner first.')
+                    args += ['--db-path', str(database), '--outputs-path', str(images), '--owner-id', owner_id]
+                    args += ['--destination', self.import_destination.get().lower()]
                     if self.source_path.get().strip():
                         args += ['--source-path', self.source_path.get().strip()]
                     if self.import_board.get().strip():
@@ -485,8 +597,16 @@ class App(ctk.CTk):
                     args += ['--board-name', selected_board, '--verbose']
             if self.dry_run.get():
                 args.append('--dry-run')
-            elif not messagebox.askokcancel('Apply changes', 'Stop InvokeAI before continuing.\nBack up your database and images.\n\nApply this operation now?', parent=self):
-                return
+            else:
+                confirmation = 'Stop InvokeAI before continuing.\nBack up your database and images.\n\nApply this operation now?'
+                if key == 'delete_project':
+                    if not self.confirm_project_deletion(project_name, project_owner, project_id):
+                        return
+                else:
+                    if key == 'snapshots':
+                        confirmation = 'Stop InvokeAI and close its browser sessions.\n\nMark unused images in the other category as intermediates?'
+                    if not messagebox.askokcancel('Apply changes', confirmation, parent=self):
+                        return
         except Exception as exc:
             self.append_log(f'[ERROR] {exc}')
             self.status.configure(text='Check configuration')
